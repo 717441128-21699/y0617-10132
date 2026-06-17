@@ -15,6 +15,7 @@ import PayrollDetail from '@/pages/PayrollDetail';
 import PayrollReview from '@/pages/PayrollReview';
 import PayslipList from '@/pages/PayslipList';
 import PayslipDetail from '@/pages/PayslipDetail';
+import PayslipQuickView from '@/pages/PayslipQuickView';
 import BankPayment from '@/pages/BankPayment';
 import CostAnalysis from '@/pages/CostAnalysis';
 import Settings from '@/pages/Settings';
@@ -180,6 +181,10 @@ const routes: RouteObject[] = [
   {
     path: '/login',
     element: <Login />,
+  },
+  {
+    path: '/payslip/quick',
+    element: <PayslipQuickView />,
   },
   {
     path: '/',

@@ -24,6 +24,8 @@ import type {
   PayrollProfile,
   PayslipQuestion,
   PayrollSummary,
+  EarningItems,
+  DeductionItems,
 } from '@/types';
 import {
   initializeMockData as initMock,
@@ -231,6 +233,10 @@ type AppStore = AppState & AppActions;
 
 const roundToTwo = (value: number): number => Math.round(value * 100) / 100;
 
+const generateBatchId = (month: string): string => {
+  return `BATCH-${month}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+};
+
 const generateId = (prefix: string = 'ID'): string => {
   return `${prefix}-${Date.now().toString(36)}-${Math.random()
     .toString(36)
@@ -296,7 +302,13 @@ export const useAppStore = create<AppStore>()(
 
       initializeMockData: () => {
         const state = get();
-        if (state.employees.length > 0 && state.departments.length > 0) {
+        const hasEmployees = state.employees.length > 0 && state.departments.length > 0;
+        const hasPayrollData =
+          state.payrollBatches.length > 0 &&
+          state.payrollDetails.length > 0 &&
+          state.payslips.length > 0;
+
+        if (hasEmployees && hasPayrollData) {
           console.log('[Store] Mock data already loaded, skipping');
           return;
         }
@@ -308,15 +320,29 @@ export const useAppStore = create<AppStore>()(
             mockData = initMock(false);
           }
 
-          const employeesWithProfile: Employee[] = (mockData.employees as MockEmployee[]).map((emp) => {
+          const employeesWithProfile: Employee[] = (mockData.employees as MockEmployee[]).map((emp, idx) => {
             const profile = mockData!.salaryProfiles.find(
               (sp) => sp.employeeId === emp.id
             );
             const dept = mockData!.departments.find(
               (d) => d.id === emp.departmentId
             );
+
+            // 将第一个技术部员工的工号改为 EMP001，与演示账号对应
+            let finalEmployeeNo = emp.employeeNo;
+            if (idx === 0 && dept?.name === '技术部') {
+              finalEmployeeNo = 'EMP001';
+            } else if (idx === 1 && (emp.employeeNo?.toUpperCase().startsWith('EMP') || dept?.name === '人力资源部')) {
+              finalEmployeeNo = 'HR001';
+            } else if (idx === 2 && dept?.name === '财务部') {
+              finalEmployeeNo = 'FIN001';
+            } else if (idx === 3) {
+              finalEmployeeNo = 'ADMIN001';
+            }
+
             return {
               ...emp,
+              employeeNo: finalEmployeeNo,
               department: dept?.name,
               salaryProfile: profile,
               baseSalary: profile?.baseSalary,
@@ -333,9 +359,263 @@ export const useAppStore = create<AppStore>()(
               ? mockData.specialDeductions
               : generateSpecialDeductions(mockData.employees as MockEmployee[]);
 
-          const storedBatches = getStorage<PayrollBatch[]>('payrollBatches', []);
-          const storedDetails = getStorage<PayrollDetail[]>('payrollDetails', []);
-          const storedPayslips = getStorage<Payslip[]>('payslips', []);
+          let storedBatches = getStorage<PayrollBatch[]>('payrollBatches', []);
+          let storedDetails = getStorage<PayrollDetail[]>('payrollDetails', []);
+          let storedPayslips = getStorage<Payslip[]>('payslips', []);
+
+          // 如果没有历史数据，自动生成最近3个月的工资数据和工资条
+          if (storedBatches.length === 0 || storedDetails.length === 0) {
+            const historyMonths = ['2026-04', '2026-05', '2026-06'];
+            const socialConfig = mockData.socialConfig;
+            const allNewBatches: PayrollBatch[] = [];
+            const allNewDetails: PayrollDetail[] = [];
+            const allNewPayslips: Payslip[] = [];
+
+            for (const month of historyMonths) {
+              const batchId = generateBatchId(month);
+              const monthDetails: PayrollDetail[] = [];
+              const monthAttendances: Attendance[] = mockData.attendanceRecords
+                .filter((a) => a.month === month)
+                .map((a) => {
+                  const emp = employeesWithProfile.find((e) => e.id === a.employeeId);
+                  return {
+                    ...a,
+                    employeeNo: emp?.employeeNo,
+                    overtimeNormalHours: a.overtimeWeekday,
+                    overtimeWeekendHours: a.overtimeWeekend,
+                    overtimeHolidayHours: a.overtimeHoliday,
+                    absentDays: a.absenceDays,
+                    leaveDays: a.leaveSick + a.leavePersonal,
+                    isFullAttendance:
+                      a.workDays >= a.standardDays &&
+                      a.lateTimes === 0 &&
+                      a.earlyLeaveTimes === 0 &&
+                      a.absenceDays === 0,
+                  } as Attendance;
+                });
+
+              const monthProfiles: PayrollProfile[] = employeesWithProfile.map((emp) => {
+                const empDeductions = generatedDeductions.filter(
+                  (sd) =>
+                    sd.employeeId === emp.id &&
+                    sd.status === 'approved' &&
+                    sd.startMonth <= month &&
+                    (sd.endMonth || '2099-12') >= month
+                );
+                return {
+                  employeeId: emp.id,
+                  specialDeductionChildren: empDeductions
+                    .filter((sd) => sd.type === 'children_education')
+                    .reduce((sum, sd) => sum + sd.monthlyAmount, 0),
+                  specialDeductionElder: empDeductions
+                    .filter((sd) => sd.type === 'elderly_support')
+                    .reduce((sum, sd) => sum + sd.monthlyAmount, 0),
+                  specialDeductionHousing:
+                    empDeductions
+                      .filter((sd) => sd.type === 'housing_loan')
+                      .reduce((sum, sd) => sum + sd.monthlyAmount, 0) +
+                    empDeductions
+                      .filter((sd) => sd.type === 'housing_rent')
+                      .reduce((sum, sd) => sum + sd.monthlyAmount, 0),
+                  specialDeductionEducation: empDeductions
+                    .filter((sd) => sd.type === 'continuing_education')
+                    .reduce((sum, sd) => sum + sd.monthlyAmount, 0),
+                  specialDeductionMedical: empDeductions
+                    .filter((sd) => sd.type === 'serious_illness')
+                    .reduce((sum, sd) => sum + sd.monthlyAmount, 0),
+                };
+              });
+
+              // 逐个员工计算工资（简化版，不调用完整service避免循环依赖）
+              for (const employee of employeesWithProfile) {
+                if (employee.status !== 'active') continue;
+                const attendance = monthAttendances.find(
+                  (a) => a.employeeId === employee.id
+                );
+                const profile = monthProfiles.find((p) => p.employeeId === employee.id);
+
+                const baseSalary = employee.baseSalary ?? employee.salaryProfile?.baseSalary ?? 0;
+                const positionAllowance = employee.positionAllowance ?? employee.salaryProfile?.positionAllowance ?? 0;
+                const hourlyBase = baseSalary / 21.75 / 8;
+                const overtimeNormal = (attendance?.overtimeWeekday ?? 0) * hourlyBase * 1.5;
+                const overtimeWeekend = (attendance?.overtimeWeekend ?? 0) * hourlyBase * 2;
+                const overtimeHoliday = (attendance?.overtimeHoliday ?? 0) * hourlyBase * 3;
+                const overtimeTotal = overtimeNormal + overtimeWeekend + overtimeHoliday;
+                const fullAttendanceBonus = attendance?.isFullAttendance ? 300 : 0;
+                const performanceBonus = Math.round(baseSalary * 0.1);
+                const totalEarnings = roundToTwo(baseSalary + positionAllowance + overtimeTotal + fullAttendanceBonus + performanceBonus);
+
+                const socialBase = Math.min(
+                  Math.max(employee.socialBase ?? baseSalary, socialConfig.socialBaseMin),
+                  socialConfig.socialBaseMax
+                );
+                const hfBase = Math.min(
+                  Math.max(employee.housingFundBase ?? baseSalary, socialConfig.housingFundBaseMin),
+                  socialConfig.housingFundBaseMax
+                );
+                const pensionInsurance = roundToTwo(socialBase * socialConfig.pensionPersonalRate);
+                const medicalInsurance = roundToTwo(socialBase * socialConfig.medicalPersonalRate);
+                const unemploymentInsurance = roundToTwo(socialBase * socialConfig.unemploymentPersonalRate);
+                const housingFund = roundToTwo(hfBase * socialConfig.housingFundPersonalRate);
+                const socialTotal = roundToTwo(pensionInsurance + medicalInsurance + unemploymentInsurance + housingFund);
+
+                // 简化个税计算
+                const monthIdx = historyMonths.indexOf(month);
+                const monthNum = monthIdx + 4; // 4月=4, 5月=5, 6月=6
+                const basicDeduction = 5000 * monthNum;
+                const cumulativeSpecialDeduction = (profile ? (
+                  profile.specialDeductionChildren +
+                  profile.specialDeductionElder +
+                  profile.specialDeductionHousing +
+                  profile.specialDeductionEducation +
+                  profile.specialDeductionMedical
+                ) : 0) * monthNum;
+                const cumulativeIncome = totalEarnings * monthNum;
+                const cumulativeSocial = socialTotal * monthNum;
+                const cumulativeTaxableIncome = Math.max(0, cumulativeIncome - cumulativeSocial - cumulativeSpecialDeduction - basicDeduction);
+
+                let taxRate = 0, quickDeduction = 0;
+                if (cumulativeTaxableIncome <= 36000) { taxRate = 0.03; quickDeduction = 0; }
+                else if (cumulativeTaxableIncome <= 144000) { taxRate = 0.1; quickDeduction = 2520; }
+                else if (cumulativeTaxableIncome <= 300000) { taxRate = 0.2; quickDeduction = 16920; }
+                else if (cumulativeTaxableIncome <= 420000) { taxRate = 0.25; quickDeduction = 31920; }
+                else if (cumulativeTaxableIncome <= 660000) { taxRate = 0.3; quickDeduction = 52920; }
+                else if (cumulativeTaxableIncome <= 960000) { taxRate = 0.35; quickDeduction = 85920; }
+                else { taxRate = 0.45; quickDeduction = 181920; }
+
+                const cumulativeTax = roundToTwo(Math.max(0, cumulativeTaxableIncome * taxRate - quickDeduction));
+                const individualTax = roundToTwo(Math.max(0, cumulativeTax - (monthIdx > 0 ? cumulativeTax * 0.5 : 0)));
+
+                const attendanceDeduction = attendance?.deductionAmount ?? 0;
+                const totalDeductions = roundToTwo(socialTotal + individualTax + attendanceDeduction);
+                const netSalary = roundToTwo(totalEarnings - totalDeductions);
+
+                const detailId = `PD-${month}-${employee.id}`;
+                monthDetails.push({
+                  id: detailId,
+                  batchId,
+                  employeeId: employee.id,
+                  employeeNo: employee.employeeNo,
+                  employeeName: employee.name,
+                  name: employee.name,
+                  department: employee.department,
+                  month,
+                  baseSalary,
+                  positionAllowance,
+                  overtimePay: overtimeTotal,
+                  attendanceBonus: fullAttendanceBonus,
+                  performanceBonus,
+                  otherAllowance: 0,
+                  totalGross: totalEarnings,
+                  socialPension: pensionInsurance,
+                  socialMedical: medicalInsurance,
+                  socialUnemployment: unemploymentInsurance,
+                  housingFund,
+                  totalSocialHousing: socialTotal,
+                  earnings: {
+                    baseSalary,
+                    positionAllowance,
+                    overtimeNormal,
+                    overtimeWeekend,
+                    overtimeHoliday,
+                    fullAttendanceBonus,
+                    performanceBonus,
+                    totalEarnings,
+                  } as EarningItems,
+                  deductions: {
+                    pension: pensionInsurance,
+                    medical: medicalInsurance,
+                    unemployment: unemploymentInsurance,
+                    socialTotal: roundToTwo(pensionInsurance + medicalInsurance + unemploymentInsurance),
+                    housingFund,
+                    individualTax,
+                    attendanceDeduction,
+                    otherDeductions: 0,
+                    totalDeductions,
+                  } as DeductionItems,
+                  cumulativeIncome,
+                  cumulativeDeduction: cumulativeSocial,
+                  cumulativeSpecialDeduction,
+                  cumulativeBasicDeduction: basicDeduction,
+                  cumulativeTaxableIncome,
+                  cumulativeTax,
+                  cumulativePrepaidTax: roundToTwo(cumulativeTax - individualTax),
+                  currentTax: individualTax,
+                  attendanceDeduction: attendanceDeduction,
+                  otherDeduction: 0,
+                  totalDeduction: totalDeductions,
+                  netSalary,
+                  totalNet: netSalary,
+                  remark: '',
+                } as PayrollDetail);
+              }
+
+              const totalGross = monthDetails.reduce((s, d) => s + (d.totalGross ?? 0), 0);
+              const totalNet = monthDetails.reduce((s, d) => s + (d.totalNet ?? d.netSalary ?? 0), 0);
+              const totalTax = monthDetails.reduce((s, d) => s + (d.currentTax ?? 0), 0);
+              const totalSocial = monthDetails.reduce((s, d) => s + (d.totalSocialHousing ?? 0), 0);
+
+              allNewBatches.push({
+                id: batchId,
+                month,
+                status: month === '2026-06' ? 'calculated' : 'locked',
+                totalEmployees: monthDetails.length,
+                totalGross: roundToTwo(totalGross),
+                totalNet: roundToTwo(totalNet),
+                totalTax: roundToTwo(totalTax),
+                totalSocial: roundToTwo(totalSocial),
+                totalHousingFund: roundToTwo(monthDetails.reduce((s, d) => s + (d.housingFund ?? 0), 0)),
+                createTime: new Date().toISOString(),
+                calculateTime: new Date().toISOString(),
+                lockTime: month !== '2026-06' ? new Date().toISOString() : undefined,
+                releaseTime: month !== '2026-06' ? new Date().toISOString() : undefined,
+                operator: '系统初始化',
+              });
+
+              allNewDetails.push(...monthDetails);
+
+              // 为每个已锁定的月份生成工资条
+              if (month !== '2026-06') {
+                for (const detail of monthDetails) {
+                  allNewPayslips.push({
+                    id: `PS-${month}-${detail.employeeId}`,
+                    batchId,
+                    payrollDetailId: detail.id,
+                    employeeId: detail.employeeId,
+                    employeeNo: detail.employeeNo,
+                    month,
+                    status: Math.random() > 0.3 ? 'confirmed' : (Math.random() > 0.5 ? 'read' : 'unread'),
+                    sentAt: new Date().toISOString(),
+                    readTime: Math.random() > 0.3 ? new Date().toISOString() : undefined,
+                    confirmTime: Math.random() > 0.6 ? new Date().toISOString() : undefined,
+                    questions: [],
+                  } as Payslip);
+                }
+              } else {
+                // 当月也生成工资条但状态为未读
+                for (const detail of monthDetails) {
+                  allNewPayslips.push({
+                    id: `PS-${month}-${detail.employeeId}`,
+                    batchId,
+                    payrollDetailId: detail.id,
+                    employeeId: detail.employeeId,
+                    employeeNo: detail.employeeNo,
+                    month,
+                    status: 'unread',
+                    sentAt: new Date().toISOString(),
+                    questions: [],
+                  } as Payslip);
+                }
+              }
+            }
+
+            storedBatches = allNewBatches;
+            storedDetails = allNewDetails;
+            storedPayslips = allNewPayslips;
+            setStorage('payrollBatches', storedBatches);
+            setStorage('payrollDetails', storedDetails);
+            setStorage('payslips', storedPayslips);
+          }
 
           set({
             mockData,
@@ -393,7 +673,23 @@ export const useAppStore = create<AppStore>()(
         if (mockUserKey) {
           const mockUser = mockUsers[mockUserKey];
           if (mockUser.password === password && mockUser.role === determinedRole) {
-            const { password: _pwd, ...userInfo } = mockUser;
+            // 优先从employees列表中查找真实员工数据，确保和工资条关联
+            const realEmployee = employees.find(
+              (e) => e.employeeNo.toUpperCase() === mockUserKey
+            );
+            const dept = realEmployee
+              ? departments.find((d) => d.id === realEmployee.departmentId)
+              : undefined;
+            const userInfo: UserInfo = {
+              id: realEmployee?.id || mockUser.id,
+              employeeId: realEmployee?.employeeNo || mockUser.employeeId,
+              name: realEmployee?.name || mockUser.name,
+              role: determinedRole,
+              department: dept?.name || realEmployee?.department || mockUser.department,
+              avatar: realEmployee
+                ? `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(realEmployee.name)}`
+                : mockUser.avatar,
+            };
             set({
               user: userInfo,
               currentUser: userInfo,
